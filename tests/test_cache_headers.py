@@ -31,3 +31,23 @@ class CacheHeaders(BaseTestCase):
 
         self.assertEqual(status, 404)
         self.assertNotEqual(max_age, 300)
+
+    def test_caches_may_serve_stale_on_error_for_half_a_day(self):
+        cve_id = self.models["cve"].id
+
+        for url in (f"/security/cves/{cve_id}.json", "/security/cves.json"):
+            response = self.client.get(url)
+            self.assertEqual(response.status_code, 200, url)
+            self.assertIn(
+                "stale-if-error=43200",
+                response.headers["Cache-Control"],
+                url,
+            )
+
+    def test_errors_get_no_stale_if_error(self):
+        response = self.client.get("/security/cves/CVE-0000-0000.json")
+
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn(
+            "stale-if-error", response.headers.get("Cache-Control", "")
+        )

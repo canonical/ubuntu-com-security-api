@@ -50,6 +50,26 @@ def skip_compression_for_unsupported_clients():
         request.environ.pop("HTTP_ACCEPT_ENCODING", None)
 
 
+# flask-base lets caches serve a stale copy for only 5 minutes when we
+# error. Keep popular pages up through longer outages instead: on
+# 2026-12-03 the same few URLs failed hundreds of times per cache unit.
+# flask-base's own hook runs after this one and keeps the value we set.
+STALE_IF_ERROR_SECONDS = 43200
+
+
+@app.after_request
+def serve_stale_on_error_for_longer(response):
+    if response.status_code == 200 and not (
+        response.cache_control.no_store
+        or response.cache_control.no_cache
+        or response.cache_control.private
+    ):
+        response.cache_control._set_cache_value(
+            "stale-if-error", str(STALE_IF_ERROR_SECONDS), int
+        )
+    return response
+
+
 app.config.update(
     {
         "APISPEC_SPEC": APISpec(
