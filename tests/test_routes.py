@@ -1,5 +1,6 @@
 import unittest
 from sqlalchemy import event
+from sqlalchemy.engine import Engine
 from tests import BaseTestCase
 from tests.fixtures import payloads
 from tests.fixtures.models import make_cve, make_notice, make_release
@@ -218,11 +219,64 @@ class TestRoutes(BaseTestCase):
             ids = {c["id"] for c in response.json["cves"]}
             assert {"CVE-2026-1234", "CVE-2026-12345"} <= ids
 
+    def test_cves_list_returns_notice_summaries_only(self):
+        cve = make_cve("CVE-2026-4321")
+        notice = make_notice("USN-9999-01", cves=[cve])
+        self.db.session.add_all([cve, notice])
+        self.db.session.commit()
+
+        response = self.client.get("/security/cves.json?q=CVE-2026-4321")
+
+        assert response.status_code == 200
+        listed = response.json["cves"][0]
+        assert listed["notices_ids"] == ["USN-9999-01"]
+        assert set(listed["notices"][0]) == {
+            "id",
+            "title",
+            "summary",
+            "published",
+            "is_hidden",
+            "type",
+        }
+
+        # The single-CVE endpoint still carries the full notice
+        detail = self.client.get("/security/cves/CVE-2026-4321.json").json
+        assert "release_packages" in detail["notices"][0]
+        assert "cves_ids" in detail["notices"][0]
+
     def test_cves_returns_200_for_non_existing_package_name(self):
         response = self.client.get("/security/cves.json?package=no-exist")
 
         assert response.status_code == 200
         assert "No CVEs with package" not in response.json.get("errors", [])
+
+    def test_cves_package_filter_also_matches_status_by_exact_name(self):
+        """
+        The package substring is resolved to exact names, so the large
+        status table can be filtered without a substring test per row.
+        """
+        statements = []
+
+        def record(conn, cursor, statement, params, context, executemany):
+            statements.append(statement)
+
+        event.listen(Engine, "before_cursor_execute", record)
+        try:
+            response = self.client.get("/security/cves.json?package=STPACK")
+            no_match = self.client.get("/security/cves.json?package=no-exist")
+        finally:
+            event.remove(Engine, "before_cursor_execute", record)
+
+        assert response.status_code == 200
+        assert [cve["id"] for cve in response.json["cves"]] == [
+            self.models["cve"].id
+        ]
+        assert no_match.json["total_results"] == 0
+
+        status_filters = [s for s in statements if "package_name ILIKE" in s]
+        assert status_filters
+        for statement in status_filters:
+            assert "package_name IN" in statement
 
     def test_cves_returns_200_for_non_existing_version(self):
         response = self.client.get("/security/cves.json?version=no-exist")

@@ -20,12 +20,22 @@ from sqlalchemy import (
     distinct,
     exists,
     func,
+    literal_column,
     nullslast,
     or_,
+    select,
     tuple_,
 )
 from sqlalchemy.exc import DataError, IntegrityError
-from sqlalchemy.orm import Query, aliased, load_only, selectinload, undefer
+from sqlalchemy.orm import (
+    Query,
+    aliased,
+    joinedload,
+    load_only,
+    selectinload,
+    undefer,
+    with_expression,
+)
 
 from webapp.auth import authorization_required, oauth_authorization_required
 from webapp.database import db
@@ -76,6 +86,22 @@ TEN_MINUTES_IN_SECONDS = 60 * 10
 FIVE_MINUTES_IN_SECONDS = 60 * 5
 MAX_PAGE = 100
 CVE_ID_PATTERN = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
+
+# cves.json?package=: when to add an exact filter on the matching names (see
+# get_cves). Postgres trigram indexes can't serve patterns under 3 chars.
+TRIGRAM_MIN_CHARS = 3
+EXACT_PACKAGE_FILTER_MAX_NAMES = 20
+
+
+# The ids of every CVE a notice covers, as one array column on the notice
+# row. An empty array, never NULL, so Notice.cves_ids can tell "loaded and
+# empty" from "not loaded".
+NOTICE_CVES_IDS = func.coalesce(
+    select(func.array_agg(notice_cves.c.cve_id))
+    .where(notice_cves.c.notice_id == Notice.id)
+    .scalar_subquery(),
+    literal_column("ARRAY[]::varchar[]"),
+)
 
 
 def preload_notice_cve_ids(cves):
@@ -145,10 +171,14 @@ def get_cve(cve_id, **kwargs):
             Notice.is_hidden.is_(False)
         )
 
+    # Every query here is a round trip to a database in another region, so
+    # the notices and their CVE ids come back with the CVE itself. Statuses
+    # stay in a query of their own: joining them as well would repeat every
+    # notice once per status row.
     cve: CVE = (
         cve_query.filter(CVE.id == cve_id.upper())
         .options(
-            selectinload(cve_notices_relation).options(
+            joinedload(cve_notices_relation).options(
                 load_only(
                     Notice.id,
                     Notice.title,
@@ -160,6 +190,7 @@ def get_cve(cve_id, **kwargs):
                     Notice.is_hidden,
                     Notice.release_packages,
                 ),
+                with_expression(Notice._cves_ids, NOTICE_CVES_IDS),
             )
         )
         .options(selectinload(CVE.statuses))
@@ -171,9 +202,6 @@ def get_cve(cve_id, **kwargs):
             jsonify({"message": f"CVE with id '{cve_id}' does not exist"}),
             404,
         )
-
-    # Cheap replacement for the selectinload(Notice.cves) this used to carry.
-    preload_notice_cve_ids([cve])
 
     return cve
 
@@ -239,7 +267,29 @@ def get_cves(**kwargs):
         if versions:
             status_preds.append(StatusAlias.release_codename.in_(versions))
         if package:
-            status_preds.append(StatusAlias.package_name.ilike(f"%{package}%"))
+            # The substring match alone makes Postgres test every status row
+            # of every active CVE when the trigram index can't narrow it:
+            # under 3 characters ("jq": 60s) or a long name matching few
+            # packages ("linux-oracle"). Then an exact filter on the names
+            # resolved from the small package table rejects rows cheaply.
+            # With many matching names it is pure overhead ("linux", 287
+            # names: 0.4s -> 3.6s), so skip it there. The results are the
+            # same either way: status.package_name references package.name.
+            pattern = f"%{package}%"
+            status_preds.append(StatusAlias.package_name.ilike(pattern))
+            package_names = [
+                name
+                for (name,) in db.session.query(Package.name).filter(
+                    Package.name.ilike(pattern)
+                )
+            ]
+            if (
+                len(package) < TRIGRAM_MIN_CHARS
+                or len(package_names) <= EXACT_PACKAGE_FILTER_MAX_NAMES
+            ):
+                status_preds.append(
+                    StatusAlias.package_name.in_(package_names)
+                )
         if component:
             status_preds.append(StatusAlias.component == component)
         if statuses:
@@ -292,19 +342,12 @@ def get_cves(**kwargs):
                 Notice.title,
                 Notice.published,
                 Notice.summary,
-                Notice.details,
-                Notice.instructions,
-                Notice.references,
                 Notice.is_hidden,
-                Notice.release_packages,
             ),
         ),
     )
 
     cves = cves_query.limit(limit).offset(offset).all()
-
-    # Cheap replacement for the selectinload(Notice.cves) this used to carry.
-    preload_notice_cve_ids(cves)
 
     result = CVEsAPISchema().dumps(
         {
@@ -409,9 +452,20 @@ def bulk_upsert_cve(*args, **kwargs):
             413,
         )
 
+    # Load only the packages this batch references: the full table is ~1.5MB
+    # of rows fetched for nothing but membership tests. New packages created
+    # below are still added to this dict and reused across the batch.
+    wanted_packages = {
+        package_data["name"]
+        for data in cves_data
+        for package_data in data.get("packages", [])
+    }
     packages = {}
-    for package in Package.query.all():
-        packages[package.name] = package
+    if wanted_packages:
+        for package in Package.query.filter(
+            Package.name.in_(wanted_packages)
+        ):
+            packages[package.name] = package
 
     for data in cves_data:
         update_cve = False
